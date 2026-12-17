@@ -745,6 +745,7 @@
         <button class="ghost" id="reminderToggle" style="flex-shrink:0; padding:8px 14px; font-size:12.5px; white-space:nowrap;">Attiva</button>
       </div>
       <button class="ghost" id="reviewTutorialBtn" style="width:100%; margin-top:16px;">&#128214; Rivedi il tutorial</button>
+      <p class="sub hidden" id="appVersionNote" style="text-align:center; font-size:11.5px; margin:14px 0 0;"></p>
     </div>
   </div>
 
@@ -1352,7 +1353,7 @@ const QV_CONFIG = {
   pro: { key: '', entitlement: 'pro' },
   privacyUrl: 'https://paolo7726.github.io/quattro-voci/privacy.html',
   termsUrl: 'https://paolo7726.github.io/quattro-voci/termini.html',
-  playUrl: '',         // link al Play Store (vuoto finché l'app non è pubblicata)
+  playUrl: 'https://play.google.com/store/apps/details?id=it.paolo77app.quattrovoci',         // link al Play Store (vuoto finché l'app non è pubblicata)
   freeLimits: { translate: 10, duel: 3 }
 };
 window.QV_CONFIG = QV_CONFIG;
@@ -13705,6 +13706,40 @@ function maybeShowPracticeReminder(){
 /* ============ PUBBLICITÀ (AdMob, solo app Android senza PRO) ============
    Un banner in fondo alla pagina, sopra la barra di navigazione. Prima del banner viene mostrato
    (se serve) il modulo di consenso GDPR configurato in AdMob › Privacy e messaggi. */
+// Altezza reale delle barre di sistema (Android 15+ disegna la pagina sotto le barre).
+// Il valore nativo è più affidabile di env(safe-area-inset-*), che il WebView non sempre riporta bene.
+async function qvApplyInsets(){
+  const I = qvPlugin('QVInsets');
+  if(!I) return;
+  try{
+    const r = await I.get();
+    const st = document.documentElement.style;
+    const ad = (QVAds.banner && !qvIsPro()) ? (r.ad || 0) : 0;
+    st.setProperty('--sys-top', (r.top || 0) + 'px');
+    // spazio in fondo = la parte coperta davvero: dal bordo alto del banner (se c'è) o dalla barra di sistema
+    st.setProperty('--bottom-pad', Math.max(ad, r.bottom || 0) + 'px');
+  }catch(e){}
+}
+function qvApplyInsetsSoon(){ [150, 600, 1500].forEach(t => setTimeout(qvApplyInsets, t)); }
+// Tastiera aperta: il banner salirebbe sopra la tastiera e coprirebbe la casella in cui si scrive.
+// Lo nascondiamo finché si scrive e lo rimettiamo quando la tastiera si chiude.
+const QVKeyboard = { open:false, base:0,
+  init(){
+    if(!QV_NATIVE) return;
+    this.base = window.innerHeight;
+    const check = () => {
+      const h = (window.visualViewport ? window.visualViewport.height : window.innerHeight);
+      if(!this.open && h > this.base) this.base = h;
+      const typing = !!(document.activeElement && /^(INPUT|TEXTAREA)$/.test(document.activeElement.tagName)
+                     && !/^(checkbox|radio|button|submit|range)$/i.test(document.activeElement.type || ''));
+      const open = typing && h < this.base * 0.8;
+      if(open !== this.open){ this.open = open; QVAds.keyboard(open); }
+    };
+    (window.visualViewport || window).addEventListener('resize', check);
+    document.addEventListener('focusout', () => setTimeout(check, 250));
+    window.addEventListener('orientationchange', () => setTimeout(() => { this.base = window.innerHeight; check(); }, 500));
+  }
+};
 const QVAds = { started:false, banner:false,
   async init(){
     if(qvIsPro()) return;
@@ -13718,18 +13753,24 @@ const QVAds = { started:false, banner:false,
       // obbligo GDPR: poter rivedere o revocare il consenso (Account › Opzioni privacy della pubblicità)
       const po = document.getElementById('privacyOptionsBtn');
       if(po) po.classList.toggle('hidden', ci.privacyOptionsRequirementStatus !== 'REQUIRED');
-      A.addListener('bannerAdSizeChanged', s => { if(!qvIsPro()) document.documentElement.style.setProperty('--ad-h', ((s && s.height) || 0) + 'px'); });
+      A.addListener('bannerAdSizeChanged', () => qvApplyInsetsSoon());
       if(qvIsPro()){ this.started = false; return; }
       await A.showBanner({ adId: QV_CONFIG.ads.banner, adSize: 'ADAPTIVE_BANNER', position: 'BOTTOM_CENTER', margin: 0 });
       this.banner = true;
+      qvApplyInsetsSoon();
       if(qvIsPro()) return this.remove();
     }catch(e){ console.warn('AdMob', e); this.started = false; }
   },
+  async keyboard(open){
+    const A = qvPlugin('AdMob'); if(!A || !this.banner) return;
+    try{ if(open) await A.hideBanner(); else await A.resumeBanner(); }catch(e){}
+    if(!open) qvApplyInsetsSoon();
+  },
   async remove(){
-    document.documentElement.style.setProperty('--ad-h', '0px');
     const A = qvPlugin('AdMob');
     if(A && this.banner){ try{ await A.removeBanner(); }catch(e){} this.banner = false; }
     this.started = false;
+    qvApplyInsetsSoon();
   }
 };
 document.getElementById('privacyOptionsBtn').onclick = async ()=>{
@@ -13743,14 +13784,16 @@ document.getElementById('privacyOptionsBtn').onclick = async ()=>{
 const QVPro = {
   on: (()=>{ try{ return localStorage.getItem('qv_pro') === '1'; }catch(e){ return false; } })(),
   fake: (()=>{ try{ return !!QV_CONFIG.testBuild && localStorage.getItem('qv_pro_fake') === '1'; }catch(e){ return false; } })(),
+  grant: (()=>{ try{ return localStorage.getItem('qv_pro_grant') === '1'; }catch(e){ return false; } })(),
   ent: null, pkgs: [], pick: null, mgmt: null, busy: false, uid: '',
+  calc(){ return !!this.ent || this.fake || this.grant; },
   plugin(){ return (QV_CONFIG.pro.key && qvPlugin('Purchases')) || null; },
-  available(){ return QV_NATIVE && (!!this.plugin() || !!QV_CONFIG.testBuild); },
+  available(){ return QV_NATIVE && (!!this.plugin() || !!QV_CONFIG.testBuild || this.grant); },
   save(){ try{ localStorage.setItem('qv_pro', this.on ? '1' : '0'); }catch(e){} },
   async init(){
-    if(this.fake) this.on = true;
+    if(this.fake || this.grant) this.on = true;
     const P = this.plugin();
-    if(!P){ this.on = this.fake; this.save(); this.sync(); return; }
+    if(!P){ this.on = this.calc(); this.save(); this.sync(); return; }
     this.sync();
     try{
       await P.configure({ apiKey: QV_CONFIG.pro.key });
@@ -13764,18 +13807,31 @@ const QVPro = {
   apply(ci){
     const ent = ci && ci.entitlements && ci.entitlements.active && ci.entitlements.active[QV_CONFIG.pro.entitlement];
     const was = this.on;
-    this.ent = ent || null; this.on = !!ent || this.fake; this.mgmt = (ci && ci.managementURL) || null; this.save();
+    this.ent = ent || null; this.on = this.calc(); this.mgmt = (ci && ci.managementURL) || null; this.save();
     if(this.on && !was) QVAds.remove();
     if(!this.on && was) QVAds.init();
     this.sync();
   },
+  // stato aggiornato da Google/RevenueCat (es. al ritorno nell'app dopo una disdetta o una scadenza)
+  async refresh(){
+    const P = this.plugin(); if(!P) return;
+    try{ const { customerInfo } = await P.getCustomerInfo(); this.apply(customerInfo); }catch(e){}
+  },
   setFake(v){
     if(!QV_CONFIG.testBuild) return;
     this.fake = !!v; try{ localStorage.setItem('qv_pro_fake', this.fake ? '1' : '0'); }catch(e){}
-    const was = this.on; this.on = this.fake || !!this.ent; this.save();
+    const was = this.on; this.on = this.calc(); this.save();
     if(this.on && !was) QVAds.remove();
     if(!this.on && was) QVAds.init();
     this.sync(); this.render();
+  },
+  // PRO regalata dall'account (documento proGrants/<uid> creato a mano nella console Firebase)
+  setGrant(v){
+    this.grant = !!v; try{ localStorage.setItem('qv_pro_grant', this.grant ? '1' : '0'); }catch(e){}
+    const was = this.on; this.on = this.calc(); this.save();
+    if(this.on && !was) QVAds.remove();
+    if(!this.on && was) QVAds.init();
+    this.sync();
   },
   async load(){
     const P = this.plugin(); if(!P) return [];
@@ -13824,9 +13880,15 @@ const QVPro = {
     qvRenderQuotaNotes();
   },
   render(){
+    const ml = document.getElementById('proManageLink'); if(ml) ml.textContent = (this.on && this.ent) ? 'Disdici o gestisci' : 'Gestisci abbonamento';
     const L = document.getElementById('proPlans'), buy = document.getElementById('proBuyBtn'), fine = document.getElementById('proFine');
     const title = document.getElementById('proTitle'), sub = document.getElementById('proSub');
     L.innerHTML = '';
+    if(this.on && this.grant && !this.ent){
+      title.textContent = 'PRO regalata';
+      sub.textContent = 'La PRO è attiva sul tuo account Quattro Voci: funziona su ogni telefono in cui entri con questo account.';
+      buy.classList.add('hidden'); fine.textContent = ''; return;
+    }
     if(this.on && this.fake && !this.ent){
       title.textContent = 'PRO di prova attiva';
       sub.textContent = 'Solo nella versione di prova: nessun abbonamento vero. Puoi spegnerla qui sotto.';
@@ -13842,7 +13904,7 @@ const QVPro = {
         : 'Abbonamento attivo';
       L.appendChild(p);
       buy.classList.add('hidden');
-      fine.textContent = 'Puoi disdire o cambiare piano da Google Play › Pagamenti e abbonamenti.';
+      fine.textContent = 'Per disdire o cambiare piano tocca «Disdici o gestisci» qui sotto: si apre la pagina del tuo abbonamento su Google Play. Dopo la disdetta la PRO resta attiva fino alla fine del periodo già pagato.';
       return;
     }
     title.textContent = 'Passa a QuattroVoci PRO';
@@ -13884,7 +13946,7 @@ const QVPro = {
     document.getElementById('proSub').textContent = reason || 'Impara senza interruzioni.';
     document.getElementById('proPrivacyLink').href = QV_CONFIG.privacyUrl;
     document.getElementById('proTermsLink').href = QV_CONFIG.termsUrl;
-    document.getElementById('proManageLink').href = this.mgmt || 'https://play.google.com/store/account/subscriptions?package=it.paolo77app.quattrovoci';
+    document.getElementById('proManageLink').href = 'https://play.google.com/store/account/subscriptions?sku=quattrovoci_pro&package=it.paolo77app.quattrovoci';
     this.render();
     if(reason) document.getElementById('proSub').textContent = reason;
     if(!this.on && !this.pkgs.length && this.plugin()){
@@ -13919,7 +13981,7 @@ document.getElementById('proFakeBtn').onclick = ()=>{
     A.exitApp();
   });
   // Tornando nell'app, riprogramma il promemoria (es. dopo mezzanotte)
-  A.addListener('resume', ()=>{ try{ refreshReminderBackground(); }catch(e){} });
+  A.addListener('resume', ()=>{ try{ refreshReminderBackground(); }catch(e){} qvApplyInsets(); QVPro.refresh(); });
 })();
 
 (async function init(){
@@ -13936,7 +13998,18 @@ document.getElementById('proFakeBtn').onclick = ()=>{
   refreshReminderBackground();
   qvRenderQuotaNotes();
   await QVPro.init();
+  qvApplyInsets();
   QVAds.init();
+  QVKeyboard.init();
+  // numero di versione dell'app (Account, in fondo): utile per capire se l'aggiornamento è arrivato
+  try{
+    const AppP = qvPlugin('App');
+    if(AppP){
+      const info = await AppP.getInfo();
+      const el = document.getElementById('appVersionNote');
+      if(el && info && info.version){ el.textContent = 'Quattro Voci · versione ' + info.version + ' (' + info.build + ')'; el.classList.remove('hidden'); }
+    }
+  }catch(e){}
 })();
 
 /* Indicatori "si può scorrere" per l'anello lingue e la barra di navigazione */
@@ -14276,8 +14349,13 @@ function translateAuthError(e){
     'auth/invalid-credential': 'Email o password errate.',
     'auth/too-many-requests': 'Troppi tentativi, riprova tra qualche minuto.',
     'auth/requires-recent-login': 'Per sicurezza, reinserisci la password e riprova.',
+    'auth/network-request-failed': 'Connessione assente o instabile: controlla internet e riprova.',
+    'auth/firebase-app-check-token-is-invalid': 'Verifica di sicurezza dell\'app non riuscita. Riprova tra poco; se continua, scrivi a quattrovoci.app@gmail.com.',
   };
-  return map[code] || 'Qualcosa è andato storto, riprova.';
+  // il codice tra parentesi aiuta l'assistenza a capire il problema
+  let msg = map[code] || ('Qualcosa è andato storto, riprova.' + (code ? ' (codice: ' + String(code).replace('auth/','') + ')' : ''));
+  if(window.__qvAppCheckErr) msg += ' [App Check: ' + window.__qvAppCheckErr + ']';
+  return msg;
 }
 
 let pendingSignupNickname = null;
@@ -14430,11 +14508,19 @@ document.getElementById('onboardSkip').onclick = closeOnboard;
 window.addEventListener('cloud-ready', ()=>{
   if(!window.cloudAPI || !window.cloudAPI.enabled) return;
   window.cloudAPI.onAuthChange(async (user)=>{
+    // cambio di account: dimentica il nickname dell'utente precedente (saluto in «Oggi», profilo)
+    const prevUid = window.cloudAPI.currentUser ? window.cloudAPI.currentUser.uid : null;
+    if((user ? user.uid : null) !== prevUid) cachedNickname = null;
     window.cloudAPI.currentUser = user;
     const btn = document.getElementById('accountBtn');
     btn.classList.toggle('logged-in', !!user);
     if(!document.getElementById('authModal').classList.contains('hidden')){
       openAuthModal();
+    }
+    if(QV_NATIVE && window.QVPro){
+      if(user && window.cloudAPI.getProGrant){
+        window.cloudAPI.getProGrant().then(g => { if(g !== null) QVPro.setGrant(g); }).catch(()=>{});
+      } else if(!user){ QVPro.setGrant(false); }
     }
     if(user){
       await syncAllLanguagesFromCloud();
@@ -14535,8 +14621,15 @@ window.addEventListener('cloud-ready', ()=>{
             provider: new CustomProvider({
               getToken: async ()=>{
                 await ready;
-                const r = await nativeAppCheck.getToken({ forceRefresh: false });
-                return { token: r.token, expireTimeMillis: r.expireTimeMillis || (Date.now() + 30 * 60 * 1000) };
+                try{
+                  const r = await nativeAppCheck.getToken({ forceRefresh: false });
+                  window.__qvAppCheckErr = '';
+                  return { token: r.token, expireTimeMillis: r.expireTimeMillis || (Date.now() + 30 * 60 * 1000) };
+                }catch(err){
+                  // conservato per mostrarlo nel messaggio d'errore (diagnosi Play Integrity)
+                  window.__qvAppCheckErr = String((err && (err.message || err.code)) || err).slice(0, 160);
+                  throw err;
+                }
               }
             }),
             isTokenAutoRefreshEnabled: true
@@ -14599,7 +14692,29 @@ window.addEventListener('cloud-ready', ()=>{
       try{ await deleteDoc(doc(db, 'directory', uid)); }catch(e){ console.warn('delete directory error', e); }
       await deleteUser(user);
     },
-    onAuthChange(cb){ if(auth) onAuthStateChanged(auth, cb); },
+    onAuthChange(cb){
+      if(!auth) return;
+      let lastUid;
+      onAuthStateChanged(auth, (user) => {
+        const uid = user ? user.uid : null;
+        // nuovo account: il nickname per la classifica settimanale va riletto
+        if(uid !== lastUid){ cachedNicknameForWeekly = null; lastUid = uid; }
+        cb(user);
+      });
+    },
+    // PRO regalata: true/false se il controllo riesce, null se non si può sapere (es. senza rete)
+    async getProGrant(){
+      if(!auth || !auth.currentUser) return false;
+      try{
+        const snap = await getDoc(doc(db, 'proGrants', auth.currentUser.uid));
+        if(!snap.exists()) return false;
+        const d = snap.data() || {};
+        if(d.active === false) return false;
+        const u = d.until;
+        const until = u && typeof u.toMillis === 'function' ? u.toMillis() : (typeof u === 'number' ? u : null);
+        return !(until && until < Date.now());
+      }catch(e){ console.warn('proGrant', e); return null; }
+    },
     async pushState(lang, stateObj){
       if(!auth || !auth.currentUser) return;
       await setDoc(doc(db, 'users', auth.currentUser.uid, 'progress', lang), stateObj);
@@ -14654,7 +14769,7 @@ window.addEventListener('cloud-ready', ()=>{
           const w = wk.data();
           tx.update(wkRef, { score: (typeof w.score === 'number' ? w.score : 0) + pts, updatedAt: serverTimestamp() });
         }else{
-          tx.set(wkRef, { uid, nickname: safeNick(cachedNicknameForWeekly), score: pts, updatedAt: serverTimestamp() });
+          tx.set(wkRef, { uid, nickname: safeNick(cachedNicknameForWeekly || d.nickname), score: pts, updatedAt: serverTimestamp() });
         }
       }); }
     },
